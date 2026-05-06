@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# ts-switch — fast, OAuth-free switching between Tailscale profiles (incl. Headscale)
+#             on macOS, even when control servers differ.
+#
+# Why this tool exists
+# --------------------
+# Tailscale stores all profile credentials in the macOS System Keychain
+# (entries: tailscale-profiles, tailscale-current-profile, tailscale-id-profile-XXXX).
+# Both your personal Tailscale and a company Headscale profile coexist there fine.
+# `tailscale switch <id>` flips the active profile pointer — but on the macsys
+# (System Extension) build the running daemon often does not cleanly re-apply the
+# new profile's control URL, DNS, and routes, leaving the connection wedged.
+# The fix that always works is: switch the profile, then bounce the system
+# extension so it cold-starts against the new profile's keychain entry.
+#
+# This script does exactly that, plus gives profiles human-friendly aliases
+# (personal/work) so you don't have to memorize hex IDs like "abcd" / "1234".
+#
+# Requires: tailscale CLI, osascript, sudo (for system-extension bounce).
+
+set -euo pipefail
+
+PROG="ts-switch"
+VERSION="0.2.0"
+
+CFG_DIR="${TS_SWITCH_HOME:-$HOME/.config/ts-switch}"
+ALIAS_FILE="$CFG_DIR/aliases"     # plain "name=id" lines
+
+# ─── ui helpers ──────────────────────────────────────────────────────────────
+if [ -t 1 ]; then
+  RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; BLU=$'\033[34m'
+  GRY=$'\033[90m'; BLD=$'\033[1m'; RST=$'\033[0m'
+else
+  RED=""; GRN=""; YLW=""; BLU=""; GRY=""; BLD=""; RST=""
+fi
+err()  { echo "${RED}error:${RST} $*" >&2; exit 1; }
+warn() { echo "${YLW}warn:${RST}  $*" >&2; }
+info() { echo "${GRY}•${RST} $*"; }
+ok()   { echo "${GRN}✓${RST} $*"; }
+
+usage() {
+  cat <<EOF
+${BLD}${PROG}${RST} v${VERSION} — Tailscale / Headscale profile switcher
+
+${BLD}Usage:${RST}
+  ${PROG} ${BLU}list${RST}                    Show all profiles (with aliases, * = active)
+  ${PROG} ${BLU}use${RST}     <name|id>       Switch profile and bounce the daemon
+  ${PROG} ${BLU}current${RST}                 Show currently active profile
+  ${PROG} ${BLU}alias${RST}   <name> <id>     Map a friendly name to a profile id
+  ${PROG} ${BLU}unalias${RST} <name>          Remove a friendly name
+  ${PROG} ${BLU}reload${RST}                  Bounce Tailscale daemon (no profile change)
+  ${PROG} ${BLU}init${RST}                    Suggest aliases for existing profiles
+  ${PROG} ${BLU}doctor${RST}                  Print diagnostic info
+  ${PROG} ${BLU}help${RST}                    Show this message
+
+${BLD}Examples:${RST}
+  ${PROG} init                  # auto-suggest aliases like personal/work
+  ${PROG} alias personal abcd
+  ${PROG} alias work 1234
+  ${PROG} use personal          # ⇒ tailscale switch abcd + restart sysext
+  ${PROG} use work
+  ${PROG} use abcd              # raw id also accepted
+
+Config: ${CFG_DIR}
+EOF
+}
+
+ensure_dirs() { mkdir -p "$CFG_DIR"; touch "$ALIAS_FILE"; }
+
+# ─── tailscale profile listing ───────────────────────────────────────────────
+# Outputs lines: <id>\t<tailnet>\t<account>\t<active 0|1>
+ts_profiles() {
+  local out
+  out=$(tailscale switch --list 2>/dev/null) || err "tailscale CLI failed (is Tailscale running?)"
+  # Skip header line ("ID  Tailnet  Account"). The active profile has '*' suffix on Account.
+  echo "$out" | awk 'NR==1 {next} NF>=3 {
+      id=$1; tailnet=$2; rest=""; for(i=3;i<=NF;i++){rest=rest (i==3?"":" ") $i}
+      active=0
+      if (rest ~ /\*$/) { active=1; sub(/\*$/, "", rest) }
+      printf "%s\t%s\t%s\t%d\n", id, tailnet, rest, active
+  }'
+}
+
+ts_active_id() {
+  ts_profiles | awk -F'\t' '$4=="1"{print $1; exit}'
+}
+
+# ─── alias map ───────────────────────────────────────────────────────────────
+alias_get_id()   { ensure_dirs; awk -F'=' -v n="$1" '$1==n{print $2; exit}' "$ALIAS_FILE"; }
+alias_get_name() { ensure_dirs; awk -F'=' -v i="$1" '$2==i{print $1; exit}' "$ALIAS_FILE"; }
+
+alias_set() {
+  local name="$1" id="$2"
+  ensure_dirs
+  # remove any existing entry with this name OR this id (so aliases stay unique)
+  local tmp; tmp=$(mktemp)
+  awk -F'=' -v n="$name" -v i="$id" '$1!=n && $2!=i' "$ALIAS_FILE" > "$tmp" || true
+  echo "${name}=${id}" >> "$tmp"
+  mv "$tmp" "$ALIAS_FILE"
+}
+
+alias_remove() {
+  local name="$1"
+  ensure_dirs
+  local tmp; tmp=$(mktemp)
+  awk -F'=' -v n="$name" '$1!=n' "$ALIAS_FILE" > "$tmp" || true
+  mv "$tmp" "$ALIAS_FILE"
+}
+
+# Resolve a user-supplied token (alias, raw id, or unique tailnet substring) → profile id.
+resolve_profile() {
+  local key="$1"
+  # 1) exact alias match
+  local id; id=$(alias_get_id "$key" || true)
+  if [ -n "$id" ]; then echo "$id"; return; fi
+  # 2) exact profile id match
+  if ts_profiles | awk -F'\t' '{print $1}' | grep -qx "$key"; then
+    echo "$key"; return
+  fi
+  # 3) unique substring of tailnet or account
+  local matches
+  matches=$(ts_profiles | awk -F'\t' -v k="$key" 'tolower($2) ~ tolower(k) || tolower($3) ~ tolower(k) {print $1}')
+  local count; count=$(echo "$matches" | grep -c . || true)
+  if [ "$count" = "1" ]; then echo "$matches"; return; fi
+  if [ "$count" -gt 1 ]; then err "ambiguous match for '${key}' — be more specific or use the id"; fi
+  err "no profile found matching '${key}' (try '${PROG} list')"
+}
+
+# ─── daemon control (macsys system extension) ───────────────────────────────
+# `tailscale switch` flips the keychain pointer immediately, but the running
+# system extension keeps state from the old profile in memory: it stays bound
+# to the old control URL, holds onto stale routes/DNS, etc. Bouncing the
+# extension forces it to cold-start against whatever profile is now marked
+# current in the keychain.
+bounce_daemon() {
+  local sudo_cmd=("sudo")
+  # accept piped password if STDIN is not a tty (mostly for tests/scripts)
+  if [ ! -t 0 ] && [ -z "${TS_SWITCH_NO_SUDO_S:-}" ]; then sudo_cmd=("sudo" "-S" "-p" ""); fi
+
+  if pgrep -x "Tailscale" >/dev/null 2>&1; then
+    info "quitting Tailscale GUI…"
+    osascript -e 'tell application "Tailscale" to quit' >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      pgrep -x "Tailscale" >/dev/null 2>&1 || break
+      sleep 0.3
+    done
+  fi
+
+  local pid
+  pid=$(pgrep -f "io.tailscale.ipn.macsys.network-extension" | head -1 || true)
+  if [ -n "$pid" ]; then
+    info "stopping system extension (pid ${pid})…"
+    "${sudo_cmd[@]}" kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.3
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      warn "system extension still alive after SIGTERM — sending SIGKILL"
+      "${sudo_cmd[@]}" kill -KILL "$pid" 2>/dev/null || true
+      sleep 0.5
+    fi
+  else
+    info "system extension not running"
+  fi
+
+  info "launching Tailscale.app (re-activates the system extension)…"
+  open -a Tailscale 2>/dev/null || warn "could not 'open -a Tailscale' — start it manually"
+
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if pgrep -f "io.tailscale.ipn.macsys.network-extension" >/dev/null 2>&1; then
+      ok "system extension is back up"
+      return 0
+    fi
+    sleep 0.5
+  done
+  warn "system extension did not appear within 5s — check 'tailscale status'"
+}
+
+# ─── commands ────────────────────────────────────────────────────────────────
+cmd_list() {
+  ensure_dirs
+  local rows
+  rows=$(ts_profiles)
+  if [ -z "$rows" ]; then
+    echo "(no profiles — log in with 'tailscale up' first)"; return
+  fi
+  printf "  %-7s %-10s %-30s %s\n" "ALIAS" "ID" "TAILNET" "ACCOUNT"
+  while IFS=$'\t' read -r id tailnet account active; do
+    [ -z "$id" ] && continue
+    local mark="  "; [ "$active" = "1" ] && mark="${GRN}* ${RST}"
+    local name; name=$(alias_get_name "$id" || true)
+    [ -z "$name" ] && name="${GRY}—${RST}"
+    printf "%s%-7s %-10s %-30s %s\n" "$mark" "$name" "$id" "$tailnet" "$account"
+  done <<< "$rows"
+}
+
+cmd_current() {
+  local id; id=$(ts_active_id || true)
+  if [ -z "$id" ]; then
+    echo "(none)"; return
+  fi
+  local name; name=$(alias_get_name "$id" || true)
+  local row; row=$(ts_profiles | awk -F'\t' -v i="$id" '$1==i{print $2"\t"$3}')
+  local tailnet account
+  tailnet=$(echo "$row" | cut -f1)
+  account=$(echo "$row" | cut -f2)
+  if [ -n "$name" ]; then
+    echo "${GRN}${name}${RST}  (${id})  ${GRY}${tailnet} — ${account}${RST}"
+  else
+    echo "${id}  ${GRY}${tailnet} — ${account}${RST}"
+  fi
+}
+
+cmd_use() {
+  local key="${1:-}"
+  [ -z "$key" ] && err "usage: ${PROG} use <name|id>"
+  ensure_dirs
+
+  local target_id; target_id=$(resolve_profile "$key")
+  local active_id; active_id=$(ts_active_id || true)
+
+  if [ "$target_id" = "$active_id" ]; then
+    info "already on profile ${target_id} — bouncing daemon anyway to refresh state"
+  else
+    info "tailscale switch → ${target_id}"
+    tailscale switch "$target_id" || err "tailscale switch failed (id=${target_id})"
+  fi
+
+  bounce_daemon
+
+  # show resulting status
+  echo
+  cmd_current
+  echo "${GRY}(verify with: tailscale status)${RST}"
+}
+
+cmd_alias() {
+  local name="${1:-}" id="${2:-}"
+  [ -z "$name" ] && err "usage: ${PROG} alias <name> <id-or-tailnet>"
+  if [ -z "$id" ]; then
+    # one-arg form: print id for that alias
+    local v; v=$(alias_get_id "$name" || true)
+    [ -n "$v" ] && echo "$v" || err "no alias named '${name}'"
+    return
+  fi
+  ensure_dirs
+  local resolved; resolved=$(resolve_profile "$id")
+  alias_set "$name" "$resolved"
+  ok "alias '${name}' → ${resolved}"
+}
+
+cmd_unalias() {
+  local name="${1:-}"
+  [ -z "$name" ] && err "usage: ${PROG} unalias <name>"
+  ensure_dirs
+  alias_remove "$name"
+  ok "removed alias '${name}'"
+}
+
+cmd_reload() {
+  bounce_daemon
+}
+
+cmd_init() {
+  ensure_dirs
+  echo "Existing profiles:"
+  cmd_list
+  echo
+  echo "Suggested aliases (heuristic — accept with 'y' or skip):"
+  while IFS=$'\t' read -r id tailnet account active; do
+    [ -z "$id" ] && continue
+    local existing; existing=$(alias_get_name "$id" || true)
+    if [ -n "$existing" ]; then
+      info "${id} already aliased → '${existing}'"; continue
+    fi
+    local suggested
+    case "$tailnet" in
+      *gmail.com|*hotmail.com|*outlook.com|*yahoo.com|*icloud.com) suggested="personal" ;;
+      *headscale*|*hs.*) suggested="work" ;;
+      *) suggested=$(echo "$tailnet" | sed 's/[^a-zA-Z0-9]/-/g' | tr 'A-Z' 'a-z' | cut -c1-12) ;;
+    esac
+    # avoid alias collision
+    if [ -n "$(alias_get_id "$suggested" || true)" ]; then
+      suggested="${suggested}-${id}"
+    fi
+    printf "  ${BLD}%s${RST} → ${YLW}%s${RST}  (%s, %s) ? [Y/n] " "$id" "$suggested" "$tailnet" "$account"
+    local ans; read -r ans || ans="n"
+    case "${ans:-y}" in
+      n|N) info "skipped" ;;
+      *)   alias_set "$suggested" "$id"; ok "alias '${suggested}' → ${id}" ;;
+    esac
+  done < <(ts_profiles)
+  echo
+  echo "Done. Try: ${PROG} list"
+}
+
+cmd_doctor() {
+  echo "${BLD}ts-switch${RST}      ${VERSION}"
+  echo "${BLD}config dir${RST}     ${CFG_DIR}"
+  echo "${BLD}aliases${RST}        $( [ -s "$ALIAS_FILE" ] && tr '\n' ' ' < "$ALIAS_FILE" || echo '(none)' )"
+  echo "${BLD}tailscale cli${RST}  $(command -v tailscale || echo MISSING)"
+  echo "${BLD}gui process${RST}    $(pgrep -x Tailscale >/dev/null && echo running || echo not-running)"
+  echo "${BLD}sysext pid${RST}     $(pgrep -f io.tailscale.ipn.macsys.network-extension | head -1 || echo none)"
+  echo
+  echo "${BLD}Profiles (tailscale switch --list):${RST}"
+  tailscale switch --list 2>&1 || true
+}
+
+# ─── dispatch ────────────────────────────────────────────────────────────────
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    list|ls)         cmd_list "$@" ;;
+    use|switch)      cmd_use "$@" ;;
+    current|active)  cmd_current "$@" ;;
+    alias)           cmd_alias "$@" ;;
+    unalias)         cmd_unalias "$@" ;;
+    reload|bounce)   cmd_reload "$@" ;;
+    init)            cmd_init "$@" ;;
+    doctor)          cmd_doctor "$@" ;;
+    -V|--version)    echo "${PROG} ${VERSION}" ;;
+    -h|--help|help|"") usage ;;
+    *) err "unknown command: ${cmd} (run '${PROG} help')" ;;
+  esac
+}
+
+main "$@"

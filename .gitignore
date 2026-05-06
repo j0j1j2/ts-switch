@@ -1,0 +1,8 @@
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local user state — should never be checked in even if generated under repo
+.config/
+aliases
